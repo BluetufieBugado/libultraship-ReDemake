@@ -106,14 +106,16 @@ cbuffer LightsCB : register(b6) {
     float4 uLPos[8]; // xyz = light position in camera space, w = radius
     float4 uLCol[8]; // rgb = light colour
     float4 uLD;      // x = shadow steps, y = shadow bias, z = shadow thickness (game units), w = shadow strength (0 = off)
+    float4 uLE;      // xyz = direction from the scene toward the sun or moon (camera space), w = 1 when there is one
+    float4 uLF;      // x = sun shadow reach (game units), y = sun shadow strength (0 = off)
 };
 
 // ---- Shadow test (Phase 3a): walks from a pixel toward a light through the depth buffer ----
 // Returns 1 when the light reaches the pixel and 0 when something in the depth buffer blocks the way.
-// p and lpos are in camera space. pix is the pixel position (used only to vary the start of the walk per pixel).
-float ShadowFactor(float3 p, float3 lpos, float2 pix) {
+// p and way are in camera space: the walk goes from p to p + way. pix is the pixel position (used only to vary the
+// start of the walk per pixel).
+float ShadowWalk(float3 p, float3 way, float2 pix) {
     int steps = (int)uLD.x;
-    float3 way = lpos - p;
     float jitter = frac(52.9829189 * frac(dot(pix, float2(0.06711056, 0.00583715))));
     float result = 1.0;
     [loop]
@@ -152,6 +154,16 @@ float ShadowFactor(float3 p, float3 lpos, float2 pix) {
         }
     }
     return result;
+}
+
+// Point light: walks from the pixel to the light.
+float ShadowFactor(float3 p, float3 lpos, float2 pix) {
+    return ShadowWalk(p, lpos - p, pix);
+}
+
+// Sun or moon: walks from the pixel along the direction of the light, for a fixed reach.
+float DirShadowFactor(float3 p, float3 dir, float2 pix) {
+    return ShadowWalk(p, dir * uLF.x, pix);
 }
 
 float4 PSLights(float4 pos : SV_Position) : SV_Target {
@@ -202,6 +214,11 @@ float4 PSShadowMask(float4 pos : SV_Position) : SV_Target {
     float ndcX = pos.x * uLB.z * 2.0 - 1.0;
     float ndcY = 1.0 - pos.y * uLB.w * 2.0;
     float3 p = float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
+    if (uLE.w > 0.0 && uLF.y > 0.0) {
+        // Sun and moon test: the mask shows only this light (white = reaches, red = blocked).
+        float sunReach = DirShadowFactor(p, uLE.xyz, pos.xy);
+        return float4(1.0, sunReach, sunReach, 1.0);
+    }
     float reach = 0.0;
     float total = 0.0;
     [loop]
@@ -467,7 +484,7 @@ static bool sDepthDbgTried = false;
 static Microsoft::WRL::ComPtr<ID3D11PixelShader> sShadowMaskPs;
 static bool sShadowMaskTried = false;
 
-// Fills the LightsCB constant buffer (20 float4, zeroed by the caller) from this frame's projection and lights.
+// Fills the LightsCB constant buffer (22 float4, zeroed by the caller) from this frame's projection and lights.
 static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t height, float* outIntensity,
                                   float* outRange, int* outCount) {
     auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
@@ -494,11 +511,23 @@ static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t heigh
     lightCb[6] = 1.0f / (float)width;
     lightCb[7] = 1.0f / (float)height;
     lightCb[8] = lightIntensity;
-    lightCb[9] = (float)lightCount;
+    // The game sends point lights (type 0) and directional lights (type 1, in slot [7]) in the same list. Points go to
+    // the point arrays; of the directional ones, the brightest is the sun or the moon.
+    int pointCount = 0;
+    int sunIndex = -1;
+    float sunBrightness = 0.0f;
     for (int i = 0; i < lightCount; i++) {
         const float* ld = gReDemakeLightData[i];
-        float* posOut = &lightCb[12 + i * 4];
-        float* colOut = &lightCb[12 + 32 + i * 4];
+        if (ld[7] > 0.5f) {
+            const float brightness = ld[4] + ld[5] + ld[6];
+            if (brightness > sunBrightness) {
+                sunBrightness = brightness;
+                sunIndex = i;
+            }
+            continue;
+        }
+        float* posOut = &lightCb[12 + pointCount * 4];
+        float* colOut = &lightCb[12 + 32 + pointCount * 4];
         posOut[0] = ld[0];
         posOut[1] = ld[1];
         posOut[2] = ld[2];
@@ -506,7 +535,9 @@ static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t heigh
         colOut[0] = ld[4];
         colOut[1] = ld[5];
         colOut[2] = ld[6];
+        pointCount++;
     }
+    lightCb[9] = (float)pointCount;
     lightCb[76] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeShadowSteps", 12), 4, 32);
     lightCb[77] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeShadowBias", 6), 0, 50);
     lightCb[78] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeShadowThickness", 60), 10, 300);
@@ -514,6 +545,24 @@ static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t heigh
     lightCb[79] =
         shadowsOn ? (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeShadowStrength", 100), 0, 100) / 100.0f
                   : 0.0f;
+    // Sun and moon (test): direction toward the light and how far to look for things that block it.
+    const bool sunOn = cvars->GetInteger("gEnhancements.RemakeSunShadows", 0) != 0 && sunIndex >= 0;
+    if (sunOn) {
+        const float flip = cvars->GetInteger("gEnhancements.RemakeSunFlip", 0) != 0 ? -1.0f : 1.0f;
+        const float* sd = gReDemakeLightData[sunIndex];
+        lightCb[80] = sd[0] * flip;
+        lightCb[81] = sd[1] * flip;
+        lightCb[82] = sd[2] * flip;
+        lightCb[83] = 1.0f;
+        lightCb[84] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeSunReach", 400), 100, 2000);
+        lightCb[85] = 1.0f;
+    }
+    static int sSunLogged = -1;
+    if ((int)sunOn != sSunLogged) {
+        sSunLogged = (int)sunOn;
+        SPDLOG_INFO("ReDemake sun shadows (DX11): {} (direction in camera space {:.2f}, {:.2f}, {:.2f}, reach {})",
+                    sunOn ? "ON" : "off", lightCb[80], lightCb[81], lightCb[82], lightCb[84]);
+    }
     static int sShadowsLogged = -1;
     if ((int)shadowsOn != sShadowsLogged) {
         sShadowsLogged = (int)shadowsOn;
@@ -522,7 +571,7 @@ static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t heigh
     }
     *outIntensity = lightIntensity;
     *outRange = lightRange;
-    *outCount = lightCount;
+    *outCount = pointCount;
     return true;
 }
 
@@ -588,7 +637,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             D3D11_BUFFER_DESC lcb;
             ZeroMemory(&lcb, sizeof(lcb));
             lcb.Usage = D3D11_USAGE_DYNAMIC;
-            lcb.ByteWidth = 20 * 16;
+            lcb.ByteWidth = 22 * 16;
             lcb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             lcb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
             if (lOk && (FAILED(mDevice->CreateBlendState(&lbd, sLightsBlend.GetAddressOf())) ||
@@ -647,7 +696,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             if (!ensureLights()) {
                 return false;
             }
-            float hCb[20 * 4] = {};
+            float hCb[22 * 4] = {};
             float hIntensity = 0.0f;
             float hRange = 0.0f;
             int hCount = 0;
@@ -942,7 +991,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
     if (!depthDebug && !gReDemakeLightsApplied && cvars->GetInteger("gEnhancements.RemakeLights", 0) != 0 &&
         gReDemakeProjCount > 0 && gReDemakeLightCount > 0 && srcFb.depth_stencil_srv.Get() != nullptr) {
         if (ensureLights()) {
-            float lightCb[20 * 4] = {};
+            float lightCb[22 * 4] = {};
             float lightIntensity = 0.0f;
             float lightRange = 0.0f;
             int lightCount = 0;

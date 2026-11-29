@@ -105,35 +105,8 @@ cbuffer LightsCB : register(b6) {
     float4 uLC;      // x = intensity, y = number of lights
     float4 uLPos[8]; // xyz = light position in camera space, w = radius
     float4 uLCol[8]; // rgb = light colour
-    float4 uLD;      // x = shadow steps, y = shadow bias, z = shadow thickness (game units)
+    float4 uLD;      // x = shadow steps, y = shadow bias, z = shadow thickness (game units), w = shadow strength (0 = off)
 };
-
-float4 PSLights(float4 pos : SV_Position) : SV_Target {
-    float d = uDepth.Load(int3((int2)pos.xy, 0));
-    if (d >= 0.99999) {
-        return float4(0.0, 0.0, 0.0, 0.0);
-    }
-    float ndcZ = d * 2.0 - 1.0;
-    float den = ndcZ * uLA.z - uLA.x;
-    if (abs(den) < 0.0000001) {
-        den = 0.0000001;
-    }
-    float dist = abs(uLA.y / den);
-    float w = abs(uLA.z) * dist;
-    float ndcX = (pos.x + 0.5) * uLB.z * 2.0 - 1.0;
-    float ndcY = 1.0 - (pos.y + 0.5) * uLB.w * 2.0;
-    float3 p = float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
-    float3 sum = float3(0.0, 0.0, 0.0);
-    for (int i = 0; i < 8; i++) {
-        if (i < (int)uLC.y) {
-            float3 dv = p - uLPos[i].xyz;
-            float r = uLPos[i].w;
-            float t = saturate(1.0 - dot(dv, dv) / (r * r));
-            sum += uLCol[i].rgb * (t * t);
-        }
-    }
-    return float4(sum * uLC.x, 0.0);
-}
 
 // ---- Shadow test (Phase 3a): walks from a pixel toward a light through the depth buffer ----
 // Returns 1 when the light reaches the pixel and 0 when something in the depth buffer blocks the way.
@@ -179,6 +152,38 @@ float ShadowFactor(float3 p, float3 lpos, float2 pix) {
         }
     }
     return result;
+}
+
+float4 PSLights(float4 pos : SV_Position) : SV_Target {
+    float d = uDepth.Load(int3((int2)pos.xy, 0));
+    if (d >= 0.99999) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float ndcZ = d * 2.0 - 1.0;
+    float den = ndcZ * uLA.z - uLA.x;
+    if (abs(den) < 0.0000001) {
+        den = 0.0000001;
+    }
+    float dist = abs(uLA.y / den);
+    float w = abs(uLA.z) * dist;
+    float ndcX = (pos.x + 0.5) * uLB.z * 2.0 - 1.0;
+    float ndcY = 1.0 - (pos.y + 0.5) * uLB.w * 2.0;
+    float3 p = float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
+    float3 sum = float3(0.0, 0.0, 0.0);
+    [loop]
+    for (int i = 0; i < 8; i++) {
+        if (i < (int)uLC.y) {
+            float3 dv = p - uLPos[i].xyz;
+            float r = uLPos[i].w;
+            float t = saturate(1.0 - dot(dv, dv) / (r * r));
+            float shade = 1.0;
+            if (uLD.w > 0.0 && t > 0.0) {
+                shade = lerp(1.0, ShadowFactor(p, uLPos[i].xyz, pos.xy), uLD.w);
+            }
+            sum += uLCol[i].rgb * (t * t * shade);
+        }
+    }
+    return float4(sum * uLC.x, 0.0);
 }
 
 // Shows the light that reaches each pixel as grey (white = full light) and the light that is blocked as red.
@@ -505,6 +510,16 @@ static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t heigh
     lightCb[76] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeShadowSteps", 12), 4, 32);
     lightCb[77] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeShadowBias", 6), 0, 50);
     lightCb[78] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeShadowThickness", 60), 10, 300);
+    const bool shadowsOn = cvars->GetInteger("gEnhancements.RemakeShadows", 0) != 0;
+    lightCb[79] =
+        shadowsOn ? (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeShadowStrength", 100), 0, 100) / 100.0f
+                  : 0.0f;
+    static int sShadowsLogged = -1;
+    if ((int)shadowsOn != sShadowsLogged) {
+        sShadowsLogged = (int)shadowsOn;
+        SPDLOG_INFO("ReDemake shadows (DX11): {} (steps {}, bias {}, thickness {}, strength {})",
+                    shadowsOn ? "ON" : "off", lightCb[76], lightCb[77], lightCb[78], lightCb[79]);
+    }
     *outIntensity = lightIntensity;
     *outRange = lightRange;
     *outCount = lightCount;

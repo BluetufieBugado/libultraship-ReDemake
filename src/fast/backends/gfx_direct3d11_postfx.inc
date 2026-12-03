@@ -107,7 +107,8 @@ cbuffer LightsCB : register(b6) {
     float4 uLCol[8]; // rgb = light colour
     float4 uLD;      // x = shadow steps, y = shadow bias, z = shadow thickness (game units), w = shadow strength (0 = off)
     float4 uLE;      // xyz = direction from the scene toward the sun or moon (camera space), w = 1 when there is one
-    float4 uLF;      // x = sun shadow reach (game units), y = sun shadow strength (0 = off)
+    float4 uLF;      // x = sun shadow reach (game units), y = sun shadow strength (0 = off), z = extra samples (0 to 3)
+    float4 uLG;      // rgb = colour of the sun or moon light (0 to 1), w = distance (game units) where the shadow has faded out
 };
 
 // ---- Shadow test (Phase 3a): walks from a pixel toward a light through the depth buffer ----
@@ -196,6 +197,49 @@ float4 PSLights(float4 pos : SV_Position) : SV_Target {
         }
     }
     return float4(sum * uLC.x, 0.0);
+}
+
+// Sun and moon shadow on the real image. The output is how much of each colour channel to take away: the blend state
+// does image = image * (1 - output), so 0 leaves the pixel alone.
+float4 PSSunShadow(float4 pos : SV_Position) : SV_Target {
+    float d = uDepth.Load(int3((int2)pos.xy, 0));
+    if (d >= 0.99999) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float ndcZ = d * 2.0 - 1.0;
+    float den = ndcZ * uLA.z - uLA.x;
+    if (abs(den) < 0.0000001) {
+        den = 0.0000001;
+    }
+    float dist = abs(uLA.y / den);
+    // Full strength up to 60% of the fade distance, then fades to nothing (far pixels have a noisy depth).
+    float fade = saturate((uLG.w - dist) / (uLG.w * 0.4));
+    if (fade <= 0.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float w = abs(uLA.z) * dist;
+    float ndcX = (pos.x + 0.5) * uLB.z * 2.0 - 1.0;
+    float ndcY = 1.0 - (pos.y + 0.5) * uLB.w * 2.0;
+    float3 p = float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
+    float reach = DirShadowFactor(p, uLE.xyz, pos.xy);
+    int extra = min((int)uLF.z, 3);
+    // Extra walks with a different start per pixel, averaged: this takes away the dotted look of the shadow edge.
+    [loop]
+    for (int e = 0; e < 3; e++) {
+        if (e >= extra) {
+            break;
+        }
+        reach += DirShadowFactor(p, uLE.xyz, pos.xy + float2(13.37, 7.77) * (float)(e + 1));
+    }
+    reach = reach / (1.0 + (float)extra);
+    float blocked = (1.0 - reach) * uLF.y * fade;
+    // Shadow colour: a cool dark tone, tinted by the colour of the light (warm sun gives a bluer shadow, the bluish
+    // moon a darker blue one). A dim light gives a weaker shadow.
+    float peak = max(uLG.r, max(uLG.g, uLG.b));
+    float3 lightTone = uLG.rgb / max(peak, 0.001);
+    float3 tint = float3(0.50, 0.55, 0.75) * (0.6 + 0.4 * lightTone);
+    float amount = sqrt(saturate(peak));
+    return float4((1.0 - tint) * (blocked * amount), 0.0);
 }
 
 // Shows the light that reaches each pixel as grey (white = full light) and the light that is blocked as red.
@@ -477,6 +521,8 @@ extern "C" int gReDemakeLightCount;
 static Microsoft::WRL::ComPtr<ID3D11Buffer> sLightsCb;
 static Microsoft::WRL::ComPtr<ID3D11PixelShader> sLightsPs;
 static Microsoft::WRL::ComPtr<ID3D11BlendState> sLightsBlend;
+static Microsoft::WRL::ComPtr<ID3D11PixelShader> sSunPs;
+static Microsoft::WRL::ComPtr<ID3D11BlendState> sSunBlend;
 static bool sLightsTried = false;
 static Microsoft::WRL::ComPtr<ID3D11Buffer> sDepthDbgCb;
 static Microsoft::WRL::ComPtr<ID3D11PixelShader> sDepthDbgPs;
@@ -484,7 +530,7 @@ static bool sDepthDbgTried = false;
 static Microsoft::WRL::ComPtr<ID3D11PixelShader> sShadowMaskPs;
 static bool sShadowMaskTried = false;
 
-// Fills the LightsCB constant buffer (22 float4, zeroed by the caller) from this frame's projection and lights.
+// Fills the LightsCB constant buffer (23 float4, zeroed by the caller) from this frame's projection and lights.
 static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t height, float* outIntensity,
                                   float* outRange, int* outCount) {
     auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
@@ -555,7 +601,12 @@ static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t heigh
         lightCb[82] = sd[2] * flip;
         lightCb[83] = 1.0f;
         lightCb[84] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeSunReach", 400), 100, 2000);
-        lightCb[85] = 1.0f;
+        lightCb[85] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeSunStrength", 70), 0, 100) / 100.0f;
+        lightCb[86] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeSunSoft", 1), 0, 3);
+        lightCb[88] = sd[4];
+        lightCb[89] = sd[5];
+        lightCb[90] = sd[6];
+        lightCb[91] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeSunFade", 2500), 500, 8000);
     }
     static int sSunLogged = -1;
     if ((int)sunOn != sSunLogged) {
@@ -637,7 +688,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             D3D11_BUFFER_DESC lcb;
             ZeroMemory(&lcb, sizeof(lcb));
             lcb.Usage = D3D11_USAGE_DYNAMIC;
-            lcb.ByteWidth = 22 * 16;
+            lcb.ByteWidth = 23 * 16;
             lcb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             lcb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
             if (lOk && (FAILED(mDevice->CreateBlendState(&lbd, sLightsBlend.GetAddressOf())) ||
@@ -647,6 +698,25 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             }
             if (sLightsPs.Get() != nullptr) {
                 SPDLOG_INFO("ReDemake lights (DX11): shader init OK");
+                // Sun and moon shadow pass (its own shader and a blend state that takes light away instead of adding).
+                // If this fails only the sun shadow is lost, the lights keep working.
+                ComPtr<ID3DBlob> sunBlob, sunErr;
+                HRESULT sunHr = mD3dCompile(kPostHlsl, strlen(kPostHlsl), nullptr, nullptr, nullptr, "PSSunShadow",
+                                            "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, sunBlob.GetAddressOf(),
+                                            sunErr.ReleaseAndGetAddressOf());
+                D3D11_BLEND_DESC sunBd = lbd;
+                sunBd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_REV_SUBTRACT;
+                if (FAILED(sunHr) ||
+                    FAILED(mDevice->CreatePixelShader(sunBlob->GetBufferPointer(), sunBlob->GetBufferSize(), nullptr,
+                                                      sSunPs.GetAddressOf())) ||
+                    FAILED(mDevice->CreateBlendState(&sunBd, sSunBlend.GetAddressOf()))) {
+                    SPDLOG_ERROR("ReDemake sun shadows (DX11): shader failed: {}",
+                                 sunErr ? (const char*)sunErr->GetBufferPointer() : "unknown");
+                    sSunPs.Reset();
+                    sSunBlend.Reset();
+                } else {
+                    SPDLOG_INFO("ReDemake sun shadows (DX11): shader init OK");
+                }
             }
         }
         return sLightsPs.Get() != nullptr && sLightsCb.Get() != nullptr && sLightsBlend.Get() != nullptr;
@@ -696,7 +766,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             if (!ensureLights()) {
                 return false;
             }
-            float hCb[22 * 4] = {};
+            float hCb[23 * 4] = {};
             float hIntensity = 0.0f;
             float hRange = 0.0f;
             int hCount = 0;
@@ -767,6 +837,12 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             ID3D11ShaderResourceView* hDepthSrv[1] = { hFb.depth_stencil_srv.Get() };
             mContext->PSSetShaderResources(1, 1, hDepthSrv);
             mContext->Draw(3, 0);
+            // Sun and moon shadow: takes light away where the sun or moon is blocked (same depth and constants).
+            if (hCb[83] > 0.5f && hCb[85] > 0.0f && sSunPs.Get() != nullptr && sSunBlend.Get() != nullptr) {
+                mContext->OMSetBlendState(sSunBlend.Get(), hNoBlendFactor, 0xFFFFFFFF);
+                mContext->PSSetShader(sSunPs.Get(), nullptr, 0);
+                mContext->Draw(3, 0);
+            }
 
             // Put everything back the way DrawTriangles expects it (the depth view is bound again last).
             mContext->PSSetShaderResources(1, 1, hPrevSrv1.GetAddressOf());
@@ -991,7 +1067,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
     if (!depthDebug && !gReDemakeLightsApplied && cvars->GetInteger("gEnhancements.RemakeLights", 0) != 0 &&
         gReDemakeProjCount > 0 && gReDemakeLightCount > 0 && srcFb.depth_stencil_srv.Get() != nullptr) {
         if (ensureLights()) {
-            float lightCb[22 * 4] = {};
+            float lightCb[23 * 4] = {};
             float lightIntensity = 0.0f;
             float lightRange = 0.0f;
             int lightCount = 0;
@@ -1016,6 +1092,12 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
                     ID3D11ShaderResourceView* lDepthSrv[1] = { srcFb.depth_stencil_srv.Get() };
                     mContext->PSSetShaderResources(1, 1, lDepthSrv);
                     mContext->Draw(3, 0);
+                    if (!useMask && lightCb[83] > 0.5f && lightCb[85] > 0.0f && sSunPs.Get() != nullptr &&
+                        sSunBlend.Get() != nullptr) {
+                        mContext->OMSetBlendState(sSunBlend.Get(), noBlendFactor, 0xFFFFFFFF);
+                        mContext->PSSetShader(sSunPs.Get(), nullptr, 0);
+                        mContext->Draw(3, 0);
+                    }
                     ID3D11ShaderResourceView* lNoSrv[1] = { nullptr };
                     mContext->PSSetShaderResources(1, 1, lNoSrv);
                     ID3D11Buffer* lNoCb[1] = { nullptr };

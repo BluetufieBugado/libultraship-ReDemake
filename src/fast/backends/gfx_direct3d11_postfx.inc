@@ -115,10 +115,12 @@ cbuffer LightsCB : register(b6) {
 // Returns 1 when the light reaches the pixel and 0 when something in the depth buffer blocks the way.
 // p and way are in camera space: the walk goes from p to p + way. pix is the pixel position (used only to vary the
 // start of the walk per pixel).
-float ShadowWalk(float3 p, float3 way, float2 pix) {
+// offFrac returns the share of the walk that could not be checked because it left the screen or went behind the camera.
+float ShadowWalkEx(float3 p, float3 way, float2 pix, out float offFrac) {
     int steps = (int)uLD.x;
     float jitter = frac(52.9829189 * frac(dot(pix, float2(0.06711056, 0.00583715))));
     float result = 1.0;
+    float offCount = 0.0;
     [loop]
     for (int k = 0; k < 32; k++) {
         if (k >= steps) {
@@ -128,6 +130,7 @@ float ShadowWalk(float3 p, float3 way, float2 pix) {
         float3 s = p + way * f;
         float sDist = -s.z;
         if (sDist < 10.0) {
+            offCount += 1.0;
             continue;
         }
         float sw = abs(uLA.z) * sDist;
@@ -135,6 +138,7 @@ float ShadowWalk(float3 p, float3 way, float2 pix) {
         float sy = s.y / (sw * uLB.y);
         float2 suv = float2((sx + 1.0) * 0.5, (1.0 - sy) * 0.5);
         if (suv.x < 0.0 || suv.x >= 1.0 || suv.y < 0.0 || suv.y >= 1.0) {
+            offCount += 1.0;
             continue;
         }
         int2 ip = int2(suv.x / uLB.z, suv.y / uLB.w);
@@ -154,7 +158,13 @@ float ShadowWalk(float3 p, float3 way, float2 pix) {
             break;
         }
     }
+    offFrac = offCount / max((float)steps, 1.0);
     return result;
+}
+
+float ShadowWalk(float3 p, float3 way, float2 pix) {
+    float unusedOff;
+    return ShadowWalkEx(p, way, pix, unusedOff);
 }
 
 // Point light: walks from the pixel to the light.
@@ -259,9 +269,21 @@ float4 PSShadowMask(float4 pos : SV_Position) : SV_Target {
     float ndcY = 1.0 - pos.y * uLB.w * 2.0;
     float3 p = float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
     if (uLE.w > 0.0 && uLF.y > 0.0) {
-        // Sun and moon test: the mask shows only this light (white = reaches, red = blocked).
-        float sunReach = DirShadowFactor(p, uLE.xyz, pos.xy);
-        return float4(1.0, sunReach, sunReach, 1.0);
+        // Sun and moon test: the mask shows only this light. White = the light reaches the pixel, red = blocked.
+        // Diagnostics for the shadow changing with the camera: blue = too far from the camera (the real shadow fades
+        // out from here), yellow = a good part of the walk left the screen, so it was not fully checked.
+        float sunOff = 0.0;
+        float sunReach = ShadowWalkEx(p, uLE.xyz * uLF.x, pos.xy, sunOff);
+        if (sunReach < 0.5) {
+            return float4(1.0, 0.0, 0.0, 1.0);
+        }
+        if (dist > uLG.w * 0.6) {
+            return float4(0.35, 0.35, 1.0, 1.0);
+        }
+        if (sunOff > 0.25) {
+            return float4(1.0, 1.0, 0.2, 1.0);
+        }
+        return float4(1.0, 1.0, 1.0, 1.0);
     }
     float reach = 0.0;
     float total = 0.0;

@@ -540,6 +540,20 @@ extern bool gReDemakeLightsApplied;
 extern "C" float gReDemakeLightData[8][8];
 extern "C" int gReDemakeLightCount;
 
+// Scene collision mesh in world space, sent by the game (z_actor.c) when the scene changes: 9 floats per triangle.
+// The game and this backend run on the same thread, so no lock is needed.
+static std::vector<float> sColTris;
+static unsigned int sColVersion = 0;
+
+extern "C" void gReDemakeSetColMesh(const float* xyz, int triCount) {
+    if (xyz == nullptr || triCount <= 0) {
+        sColTris.clear();
+    } else {
+        sColTris.assign(xyz, xyz + (size_t)triCount * 9);
+    }
+    sColVersion++;
+}
+
 static Microsoft::WRL::ComPtr<ID3D11Buffer> sLightsCb;
 static Microsoft::WRL::ComPtr<ID3D11PixelShader> sLightsPs;
 static Microsoft::WRL::ComPtr<ID3D11BlendState> sLightsBlend;

@@ -65,6 +65,7 @@ float4 PSComposite(float4 pos : SV_Position) : SV_Target {
 
 // ---- Depth debug (Phase 2 test): shows the game's depth buffer as grey levels ----
 Texture2D<float> uDepth : register(t1);
+Texture2D<float> uMap : register(t2); // sun shadow map: distance from the sun plane (0 to 1)
 
 cbuffer DepthDbgCB : register(b5) {
     float4 uDbgA; // x = M22, y = M32, z = M23 of the projection, w = 1 when a projection is available
@@ -109,6 +110,14 @@ cbuffer LightsCB : register(b6) {
     float4 uLE;      // xyz = direction from the scene toward the sun or moon (camera space), w = 1 when there is one
     float4 uLF;      // x = sun shadow reach (game units), y = sun shadow strength (0 = off), z = extra samples (0 to 3)
     float4 uLG;      // rgb = colour of the sun or moon light (0 to 1), w = distance (game units) where the shadow has faded out
+    float4 uLH;      // xyz = camera space to world space, row 0; w = 1 when the sun shadow map is used
+    float4 uLI;      // xyz = camera space to world space, row 1; w = half size of the map area (game units)
+    float4 uLJ;      // xyz = camera space to world space, row 2; w = half of the depth range of the map (game units)
+    float4 uLK;      // xyz = camera space to world space, row 3 (translation); w = bias (game units)
+    float4 uLL;      // xyz = light "right" axis (world)
+    float4 uLM;      // xyz = light "up" axis (world)
+    float4 uLN;      // xyz = direction toward the light (world); w = size of the map in texels
+    float4 uLO;      // xyz = centre of the map area (world); w = distance between the taps (texels)
 };
 
 // ---- Shadow test (Phase 3a): walks from a pixel toward a light through the depth buffer ----
@@ -209,6 +218,37 @@ float4 PSLights(float4 pos : SV_Position) : SV_Target {
     return float4(sum * uLC.x, 0.0);
 }
 
+// Sun shadow map: the point (camera space) goes to the world and then to the light's view, and is compared with the
+// depth map drawn from the sun. Does not depend on what the camera sees. Returns 1 when the light reaches the point and
+// 0 when the map has something in the way. outside is set to 1 when the map does not cover the point (the result is 1).
+float MapShadowFactor(float3 p, out float outside) {
+    float3 wp = p.x * uLH.xyz + p.y * uLI.xyz + p.z * uLJ.xyz + uLK.xyz;
+    float3 d = wp - uLO.xyz;
+    float lx = dot(d, uLL.xyz) / uLI.w;
+    float ly = dot(d, uLM.xyz) / uLI.w;
+    float recv = uLJ.w - dot(d, uLN.xyz);
+    outside = 0.0;
+    if (abs(lx) >= 1.0 || abs(ly) >= 1.0 || recv <= 0.0 || recv >= 2.0 * uLJ.w) {
+        outside = 1.0;
+        return 1.0;
+    }
+    float size = uLN.w;
+    int2 base = (int2)floor(float2((lx * 0.5 + 0.5) * size, (0.5 - ly * 0.5) * size));
+    int tapStep = max((int)uLO.w, 1);
+    int2 hi = int2((int)size - 1, (int)size - 1);
+    float lit = 0.0;
+    [unroll]
+    for (int oy = -1; oy <= 1; oy++) {
+        [unroll]
+        for (int ox = -1; ox <= 1; ox++) {
+            int2 tp = clamp(base + int2(ox, oy) * tapStep, int2(0, 0), hi);
+            float mapDist = uMap.Load(int3(tp, 0)) * (2.0 * uLJ.w);
+            lit += (recv - uLK.w > mapDist) ? 0.0 : 1.0;
+        }
+    }
+    return lit / 9.0;
+}
+
 // Sun and moon shadow on the real image. The output is how much of each colour channel to take away: the blend state
 // does image = image * (1 - output), so 0 leaves the pixel alone.
 float4 PSSunShadow(float4 pos : SV_Position) : SV_Target {
@@ -231,17 +271,24 @@ float4 PSSunShadow(float4 pos : SV_Position) : SV_Target {
     float ndcX = (pos.x + 0.5) * uLB.z * 2.0 - 1.0;
     float ndcY = 1.0 - (pos.y + 0.5) * uLB.w * 2.0;
     float3 p = float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
-    float reach = DirShadowFactor(p, uLE.xyz, pos.xy);
-    int extra = min((int)uLF.z, 3);
-    // Extra walks with a different start per pixel, averaged: this takes away the dotted look of the shadow edge.
-    [loop]
-    for (int e = 0; e < 3; e++) {
-        if (e >= extra) {
-            break;
+    float reach = 1.0;
+    if (uLH.w > 0.5) {
+        // Sun shadow map: the same for any camera angle.
+        float outsideMap;
+        reach = MapShadowFactor(p, outsideMap);
+    } else {
+        reach = DirShadowFactor(p, uLE.xyz, pos.xy);
+        int extra = min((int)uLF.z, 3);
+        // Extra walks with a different start per pixel, averaged: this takes away the dotted look of the shadow edge.
+        [loop]
+        for (int e = 0; e < 3; e++) {
+            if (e >= extra) {
+                break;
+            }
+            reach += DirShadowFactor(p, uLE.xyz, pos.xy + float2(13.37, 7.77) * (float)(e + 1));
         }
-        reach += DirShadowFactor(p, uLE.xyz, pos.xy + float2(13.37, 7.77) * (float)(e + 1));
+        reach = reach / (1.0 + (float)extra);
     }
-    reach = reach / (1.0 + (float)extra);
     float blocked = (1.0 - reach) * uLF.y * fade;
     // Shadow colour: a cool dark tone, tinted by the colour of the light (warm sun gives a bluer shadow, the bluish
     // moon a darker blue one). A dim light gives a weaker shadow.
@@ -268,6 +315,22 @@ float4 PSShadowMask(float4 pos : SV_Position) : SV_Target {
     float ndcX = pos.x * uLB.z * 2.0 - 1.0;
     float ndcY = 1.0 - pos.y * uLB.w * 2.0;
     float3 p = float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
+    if (uLE.w > 0.0 && uLF.y > 0.0 && uLH.w > 0.5) {
+        // Sun shadow map: white = the light reaches the pixel, red = blocked, blue = too far from the camera (the real
+        // shadow fades out), green = outside the area the map covers.
+        float outsideMap;
+        float mapReach = MapShadowFactor(p, outsideMap);
+        if (outsideMap > 0.5) {
+            return float4(0.3, 1.0, 0.3, 1.0);
+        }
+        if (mapReach < 0.5) {
+            return float4(1.0, 0.0, 0.0, 1.0);
+        }
+        if (dist > uLG.w * 0.6) {
+            return float4(0.35, 0.35, 1.0, 1.0);
+        }
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
     if (uLE.w > 0.0 && uLF.y > 0.0) {
         // Sun and moon test: the mask shows only this light. White = the light reaches the pixel, red = blocked.
         // Diagnostics for the shadow changing with the camera: blue = too far from the camera (the real shadow fades
@@ -567,6 +630,110 @@ static Microsoft::WRL::ComPtr<ID3D11PixelShader> sShadowMaskPs;
 static bool sShadowMaskTried = false;
 
 // Fills the LightsCB constant buffer (23 float4, zeroed by the caller) from this frame's projection and lights.
+// Number of float4 in the lights constant buffer (see LightsCB in the shader).
+static const int kLightsCbVec4 = 31;
+
+// Sun shadow map (test). The game (z_actor.c) sends, once per frame, the direction of the sun in the world, the matrix that
+// takes camera space to world space (4 rows of xyz) and the point the map is centred on (Link).
+struct ReDemakeSunFrameData {
+    bool valid;
+    float dir[3];
+    float camToWorld[12];
+    float focus[3];
+};
+static ReDemakeSunFrameData sSunFrame = {};
+
+extern "C" void gReDemakeSetSunFrame(const float* sunDirWorld, const float* camToWorld, const float* focus) {
+    if (sunDirWorld == nullptr || camToWorld == nullptr || focus == nullptr) {
+        sSunFrame.valid = false;
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        sSunFrame.dir[i] = sunDirWorld[i];
+        sSunFrame.focus[i] = focus[i];
+    }
+    for (int i = 0; i < 12; i++) {
+        sSunFrame.camToWorld[i] = camToWorld[i];
+    }
+    sSunFrame.valid = true;
+}
+
+static const int kSunMapSize = 1024;
+static const size_t kSunMapMaxTris = 40000;
+
+// The area the map covers: a square of 2 * halfSize game units seen from the sun, centred on the player.
+struct ReDemakeSunMapFrame {
+    float right[3];
+    float up[3];
+    float dir[3];
+    float center[3];
+    float halfSize;
+    float halfDepth;
+};
+
+static bool ReDemakeSunMapFrameCompute(ReDemakeSunMapFrame* f, bool flip) {
+    if (!sSunFrame.valid) {
+        return false;
+    }
+    const float sgn = flip ? -1.0f : 1.0f;
+    float l[3] = { sSunFrame.dir[0] * sgn, sSunFrame.dir[1] * sgn, sSunFrame.dir[2] * sgn };
+    const float len = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+    if (len < 0.0001f) {
+        return false;
+    }
+    for (int i = 0; i < 3; i++) {
+        l[i] /= len;
+    }
+    float h[3] = { 0.0f, 1.0f, 0.0f };
+    if (fabsf(l[1]) > 0.95f) {
+        h[0] = 1.0f;
+        h[1] = 0.0f;
+    }
+    float r[3] = { h[1] * l[2] - h[2] * l[1], h[2] * l[0] - h[0] * l[2], h[0] * l[1] - h[1] * l[0] };
+    const float rl = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    if (rl < 0.0001f) {
+        return false;
+    }
+    for (int i = 0; i < 3; i++) {
+        r[i] /= rl;
+    }
+    float u[3] = { l[1] * r[2] - l[2] * r[1], l[2] * r[0] - l[0] * r[2], l[0] * r[1] - l[1] * r[0] };
+    f->halfSize = 1500.0f;
+    f->halfDepth = 4000.0f;
+    // Move the centre in whole texels (in the light's view) so the map does not shimmer when the player walks.
+    const float texel = 2.0f * f->halfSize / (float)kSunMapSize;
+    const float* fc = sSunFrame.focus;
+    float fx = fc[0] * r[0] + fc[1] * r[1] + fc[2] * r[2];
+    float fy = fc[0] * u[0] + fc[1] * u[1] + fc[2] * u[2];
+    const float fz = fc[0] * l[0] + fc[1] * l[1] + fc[2] * l[2];
+    fx = floorf(fx / texel) * texel;
+    fy = floorf(fy / texel) * texel;
+    for (int i = 0; i < 3; i++) {
+        f->right[i] = r[i];
+        f->up[i] = u[i];
+        f->dir[i] = l[i];
+        f->center[i] = r[i] * fx + u[i] * fy + l[i] * fz;
+    }
+    return true;
+}
+
+static Microsoft::WRL::ComPtr<ID3D11Texture2D> sMapTex;
+static Microsoft::WRL::ComPtr<ID3D11DepthStencilView> sMapDsv;
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sMapSrv;
+static Microsoft::WRL::ComPtr<ID3D11VertexShader> sMapVs;
+static Microsoft::WRL::ComPtr<ID3D11InputLayout> sMapLayout;
+static Microsoft::WRL::ComPtr<ID3D11Buffer> sMapVb;
+static Microsoft::WRL::ComPtr<ID3D11RasterizerState> sMapRaster;
+static Microsoft::WRL::ComPtr<ID3D11DepthStencilState> sMapDepthState;
+static bool sMapTried = false;
+static bool sMapReady = false;
+
+static const char* kSunMapHlsl = R"(
+float4 VSMap(float3 p : POSITION) : SV_Position {
+    return float4(p, 1.0);
+}
+)";
+
 static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t height, float* outIntensity,
                                   float* outRange, int* outCount) {
     auto cvars = Ship::Context::GetRawInstance()->GetConsoleVariables();
@@ -643,6 +810,30 @@ static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t heigh
         lightCb[89] = sd[5];
         lightCb[90] = sd[6];
         lightCb[91] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeSunFade", 2500), 500, 8000);
+    }
+    // Sun shadow map (test): constants to go from camera space to the map. The flag in [95] stays 0 when the map cannot
+    // be used this frame, and the shader then uses the walk through the depth buffer.
+    if (sunOn && cvars->GetInteger("gEnhancements.RemakeSunMap", 0) != 0) {
+        ReDemakeSunMapFrame mapFrame;
+        if (ReDemakeSunMapFrameCompute(&mapFrame, cvars->GetInteger("gEnhancements.RemakeSunFlip", 0) != 0)) {
+            for (int row = 0; row < 4; row++) {
+                lightCb[92 + row * 4 + 0] = sSunFrame.camToWorld[row * 3 + 0];
+                lightCb[92 + row * 4 + 1] = sSunFrame.camToWorld[row * 3 + 1];
+                lightCb[92 + row * 4 + 2] = sSunFrame.camToWorld[row * 3 + 2];
+            }
+            lightCb[95] = 1.0f;
+            lightCb[99] = mapFrame.halfSize;
+            lightCb[103] = mapFrame.halfDepth;
+            lightCb[107] = (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeSunMapBias", 12), 0, 60);
+            for (int i = 0; i < 3; i++) {
+                lightCb[108 + i] = mapFrame.right[i];
+                lightCb[112 + i] = mapFrame.up[i];
+                lightCb[116 + i] = mapFrame.dir[i];
+                lightCb[120 + i] = mapFrame.center[i];
+            }
+            lightCb[119] = (float)kSunMapSize;
+            lightCb[123] = 1.0f + (float)PostClampInt(cvars->GetInteger("gEnhancements.RemakeSunSoft", 1), 0, 3);
+        }
     }
     static int sSunLogged = -1;
     if ((int)sunOn != sSunLogged) {
@@ -724,7 +915,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             D3D11_BUFFER_DESC lcb;
             ZeroMemory(&lcb, sizeof(lcb));
             lcb.Usage = D3D11_USAGE_DYNAMIC;
-            lcb.ByteWidth = 23 * 16;
+            lcb.ByteWidth = kLightsCbVec4 * 16;
             lcb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             lcb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
             if (lOk && (FAILED(mDevice->CreateBlendState(&lbd, sLightsBlend.GetAddressOf())) ||
@@ -779,10 +970,225 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
         return sShadowMaskPs.Get() != nullptr;
     };
 
+    // Sun shadow map (test): draws the scene collision seen from the sun into a depth map (once, then only when the sun,
+    // the player or the scene changes). It saves and puts back everything it changes in the pipeline, so it can be called
+    // at any point. Returns false when the map cannot be used.
+    auto ensureSunMap = [this]() -> bool {
+        if (!sMapTried) {
+            sMapTried = true;
+            ComPtr<ID3DBlob> vsBlob, vsErr;
+            HRESULT hr = mD3dCompile(kSunMapHlsl, strlen(kSunMapHlsl), nullptr, nullptr, nullptr, "VSMap", "vs_4_0",
+                                     D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, vsBlob.GetAddressOf(),
+                                     vsErr.ReleaseAndGetAddressOf());
+            bool ok = SUCCEEDED(hr);
+            if (ok) {
+                ok = SUCCEEDED(mDevice->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr,
+                                                           sMapVs.GetAddressOf()));
+            }
+            if (ok) {
+                D3D11_INPUT_ELEMENT_DESC ied[1];
+                ZeroMemory(ied, sizeof(ied));
+                ied[0].SemanticName = "POSITION";
+                ied[0].SemanticIndex = 0;
+                ied[0].Format = DXGI_FORMAT_R32G32B32_FLOAT;
+                ied[0].InputSlot = 0;
+                ied[0].AlignedByteOffset = 0;
+                ied[0].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
+                ied[0].InstanceDataStepRate = 0;
+                ok = SUCCEEDED(mDevice->CreateInputLayout(ied, 1, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(),
+                                                          sMapLayout.GetAddressOf()));
+            }
+            if (ok) {
+                D3D11_TEXTURE2D_DESC td;
+                ZeroMemory(&td, sizeof(td));
+                td.Width = kSunMapSize;
+                td.Height = kSunMapSize;
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_R32_TYPELESS;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+                D3D11_DEPTH_STENCIL_VIEW_DESC dvd;
+                ZeroMemory(&dvd, sizeof(dvd));
+                dvd.Format = DXGI_FORMAT_D32_FLOAT;
+                dvd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+                D3D11_SHADER_RESOURCE_VIEW_DESC svd;
+                ZeroMemory(&svd, sizeof(svd));
+                svd.Format = DXGI_FORMAT_R32_FLOAT;
+                svd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                svd.Texture2D.MipLevels = 1;
+                svd.Texture2D.MostDetailedMip = 0;
+                ok = SUCCEEDED(mDevice->CreateTexture2D(&td, nullptr, sMapTex.GetAddressOf())) &&
+                     SUCCEEDED(mDevice->CreateDepthStencilView(sMapTex.Get(), &dvd, sMapDsv.GetAddressOf())) &&
+                     SUCCEEDED(mDevice->CreateShaderResourceView(sMapTex.Get(), &svd, sMapSrv.GetAddressOf()));
+            }
+            if (ok) {
+                D3D11_BUFFER_DESC bd;
+                ZeroMemory(&bd, sizeof(bd));
+                bd.Usage = D3D11_USAGE_DYNAMIC;
+                bd.ByteWidth = (UINT)(kSunMapMaxTris * 9 * sizeof(float));
+                bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                D3D11_RASTERIZER_DESC rd;
+                ZeroMemory(&rd, sizeof(rd));
+                rd.FillMode = D3D11_FILL_SOLID;
+                rd.CullMode = D3D11_CULL_NONE;
+                rd.DepthClipEnable = TRUE;
+                D3D11_DEPTH_STENCIL_DESC dsd;
+                ZeroMemory(&dsd, sizeof(dsd));
+                dsd.DepthEnable = TRUE;
+                dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+                dsd.DepthFunc = D3D11_COMPARISON_LESS;
+                ok = SUCCEEDED(mDevice->CreateBuffer(&bd, nullptr, sMapVb.GetAddressOf())) &&
+                     SUCCEEDED(mDevice->CreateRasterizerState(&rd, sMapRaster.GetAddressOf())) &&
+                     SUCCEEDED(mDevice->CreateDepthStencilState(&dsd, sMapDepthState.GetAddressOf()));
+            }
+            sMapReady = ok;
+            if (ok) {
+                SPDLOG_INFO("ReDemake sun shadow map (DX11): init OK ({}x{})", kSunMapSize, kSunMapSize);
+            } else {
+                SPDLOG_ERROR("ReDemake sun shadow map (DX11): init FAILED: {}",
+                             vsErr ? (const char*)vsErr->GetBufferPointer() : "could not create the resources");
+            }
+        }
+        if (!sMapReady) {
+            return false;
+        }
+
+        auto mcv = Ship::Context::GetRawInstance()->GetConsoleVariables();
+        ReDemakeSunMapFrame mf;
+        if (!ReDemakeSunMapFrameCompute(&mf, mcv->GetInteger("gEnhancements.RemakeSunFlip", 0) != 0)) {
+            return false;
+        }
+
+        // Nothing changed since the last time the map was drawn: it is still good.
+        static float sKey[6] = {};
+        static unsigned int sKeyVersion = 0xFFFFFFFFu;
+        static bool sKeyValid = false;
+        const float key[6] = { mf.center[0], mf.center[1], mf.center[2], mf.dir[0], mf.dir[1], mf.dir[2] };
+        if (sKeyValid && sKeyVersion == sColVersion && memcmp(sKey, key, sizeof(key)) == 0) {
+            return true;
+        }
+
+        size_t triCount = sColTris.size() / 9;
+        if (triCount > kSunMapMaxTris) {
+            static bool sLoggedCap = false;
+            if (!sLoggedCap) {
+                sLoggedCap = true;
+                SPDLOG_WARN("ReDemake sun shadow map (DX11): {} triangles in the scene, only the first {} are used",
+                            triCount, kSunMapMaxTris);
+            }
+            triCount = kSunMapMaxTris;
+        }
+
+        // Scene triangles go to the light's view on the CPU: x and y in -1..1 over the map area, z in 0..1 = how far the
+        // point is from the sun's side of the depth range (smaller = closer to the sun).
+        static std::vector<float> sMapVerts;
+        sMapVerts.resize(triCount * 9);
+        const float invHalf = 1.0f / mf.halfSize;
+        const float invRange = 1.0f / (2.0f * mf.halfDepth);
+        for (size_t v = 0; v < triCount * 3; v++) {
+            const float* w = &sColTris[v * 3];
+            const float dx = w[0] - mf.center[0];
+            const float dy = w[1] - mf.center[1];
+            const float dz = w[2] - mf.center[2];
+            sMapVerts[v * 3 + 0] = (dx * mf.right[0] + dy * mf.right[1] + dz * mf.right[2]) * invHalf;
+            sMapVerts[v * 3 + 1] = (dx * mf.up[0] + dy * mf.up[1] + dz * mf.up[2]) * invHalf;
+            sMapVerts[v * 3 + 2] = (mf.halfDepth - (dx * mf.dir[0] + dy * mf.dir[1] + dz * mf.dir[2])) * invRange;
+        }
+        if (triCount > 0) {
+            D3D11_MAPPED_SUBRESOURCE ms;
+            ZeroMemory(&ms, sizeof(ms));
+            if (FAILED(mContext->Map(sMapVb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                return false;
+            }
+            memcpy(ms.pData, sMapVerts.data(), triCount * 9 * sizeof(float));
+            mContext->Unmap(sMapVb.Get(), 0);
+        }
+
+        // Save what we are about to change.
+        ComPtr<ID3D11RenderTargetView> prevRtv;
+        ComPtr<ID3D11DepthStencilView> prevDsv;
+        mContext->OMGetRenderTargets(1, prevRtv.GetAddressOf(), prevDsv.GetAddressOf());
+        UINT numVp = 1;
+        D3D11_VIEWPORT prevVp;
+        mContext->RSGetViewports(&numVp, &prevVp);
+        ComPtr<ID3D11RasterizerState> prevRs;
+        mContext->RSGetState(prevRs.GetAddressOf());
+        ComPtr<ID3D11DepthStencilState> prevDs;
+        UINT prevRef = 0;
+        mContext->OMGetDepthStencilState(prevDs.GetAddressOf(), &prevRef);
+        ComPtr<ID3D11InputLayout> prevLayout;
+        mContext->IAGetInputLayout(prevLayout.GetAddressOf());
+        D3D11_PRIMITIVE_TOPOLOGY prevTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        mContext->IAGetPrimitiveTopology(&prevTopo);
+        ComPtr<ID3D11Buffer> prevVb;
+        UINT prevStride = 0;
+        UINT prevOffset = 0;
+        mContext->IAGetVertexBuffers(0, 1, prevVb.GetAddressOf(), &prevStride, &prevOffset);
+        ComPtr<ID3D11VertexShader> prevVs;
+        mContext->VSGetShader(prevVs.GetAddressOf(), nullptr, nullptr);
+        ComPtr<ID3D11PixelShader> prevPs;
+        mContext->PSGetShader(prevPs.GetAddressOf(), nullptr, nullptr);
+        ComPtr<ID3D11ShaderResourceView> prevSrv2;
+        mContext->PSGetShaderResources(2, 1, prevSrv2.GetAddressOf());
+
+        // The map cannot be read while it is drawn into.
+        ID3D11ShaderResourceView* noSrv[1] = { nullptr };
+        mContext->PSSetShaderResources(2, 1, noSrv);
+        mContext->OMSetRenderTargets(0, nullptr, sMapDsv.Get());
+        D3D11_VIEWPORT vp;
+        vp.TopLeftX = 0.0f;
+        vp.TopLeftY = 0.0f;
+        vp.Width = (float)kSunMapSize;
+        vp.Height = (float)kSunMapSize;
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+        mContext->RSSetViewports(1, &vp);
+        mContext->RSSetState(sMapRaster.Get());
+        mContext->OMSetDepthStencilState(sMapDepthState.Get(), 0);
+        mContext->ClearDepthStencilView(sMapDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        if (triCount > 0) {
+            const UINT stride = 3 * sizeof(float);
+            const UINT offset = 0;
+            ID3D11Buffer* vbs[1] = { sMapVb.Get() };
+            mContext->IASetInputLayout(sMapLayout.Get());
+            mContext->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            mContext->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+            mContext->VSSetShader(sMapVs.Get(), nullptr, 0);
+            mContext->PSSetShader(nullptr, nullptr, 0);
+            mContext->Draw((UINT)(triCount * 3), 0);
+        }
+
+        // Put everything back.
+        mContext->OMSetRenderTargets(1, prevRtv.GetAddressOf(), prevDsv.Get());
+        mContext->RSSetViewports(1, &prevVp);
+        mContext->RSSetState(prevRs.Get());
+        mContext->OMSetDepthStencilState(prevDs.Get(), prevRef);
+        mContext->IASetInputLayout(prevLayout.Get());
+        mContext->IASetPrimitiveTopology(prevTopo);
+        mContext->IASetVertexBuffers(0, 1, prevVb.GetAddressOf(), &prevStride, &prevOffset);
+        mContext->VSSetShader(prevVs.Get(), nullptr, 0);
+        mContext->PSSetShader(prevPs.Get(), nullptr, 0);
+        mContext->PSSetShaderResources(2, 1, prevSrv2.GetAddressOf());
+
+        memcpy(sKey, key, sizeof(key));
+        sKeyVersion = sColVersion;
+        sKeyValid = true;
+        static bool sLoggedMap = false;
+        if (!sLoggedMap) {
+            sLoggedMap = true;
+            SPDLOG_INFO("ReDemake sun shadow map (DX11): drawn ({} triangles, area {} units wide)", triCount,
+                        (int)(mf.halfSize * 2.0f));
+        }
+        return true;
+    };
+
     // Hook called by the interpreter when the 3D world is finished and the HUD is about to be drawn: applies the point
     // lights straight onto the game image (only the world is in it at that moment), so the HUD is not brightened.
     if (!gReDemakeLightsHook) {
-        gReDemakeLightsHook = [this, ensureLights](int hookFbId) -> bool {
+        gReDemakeLightsHook = [this, ensureLights, ensureSunMap](int hookFbId) -> bool {
             auto hcv = Ship::Context::GetRawInstance()->GetConsoleVariables();
             if (hcv->GetInteger("gEnhancements.RemakePostFx", 0) == 0 ||
                 hcv->GetInteger("gEnhancements.RemakeLights", 0) == 0 ||
@@ -802,12 +1208,15 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             if (!ensureLights()) {
                 return false;
             }
-            float hCb[23 * 4] = {};
+            float hCb[kLightsCbVec4 * 4] = {};
             float hIntensity = 0.0f;
             float hRange = 0.0f;
             int hCount = 0;
             if (!ReDemakeBuildLightsCb(hCb, hTex.width, hTex.height, &hIntensity, &hRange, &hCount)) {
                 return false;
+            }
+            if (hCb[95] > 0.5f && !ensureSunMap()) {
+                hCb[95] = 0.0f;
             }
             D3D11_MAPPED_SUBRESOURCE hMs;
             ZeroMemory(&hMs, sizeof(hMs));
@@ -846,6 +1255,8 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             mContext->PSGetShader(hPrevPs.GetAddressOf(), nullptr, nullptr);
             ComPtr<ID3D11ShaderResourceView> hPrevSrv1;
             mContext->PSGetShaderResources(1, 1, hPrevSrv1.GetAddressOf());
+            ComPtr<ID3D11ShaderResourceView> hPrevSrv2;
+            mContext->PSGetShaderResources(2, 1, hPrevSrv2.GetAddressOf());
             ComPtr<ID3D11Buffer> hPrevCb6;
             mContext->PSGetConstantBuffers(6, 1, hPrevCb6.GetAddressOf());
 
@@ -872,6 +1283,8 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             mContext->PSSetConstantBuffers(6, 1, hCbs);
             ID3D11ShaderResourceView* hDepthSrv[1] = { hFb.depth_stencil_srv.Get() };
             mContext->PSSetShaderResources(1, 1, hDepthSrv);
+            ID3D11ShaderResourceView* hMapSrv[1] = { hCb[95] > 0.5f ? sMapSrv.Get() : nullptr };
+            mContext->PSSetShaderResources(2, 1, hMapSrv);
             mContext->Draw(3, 0);
             // Sun and moon shadow: takes light away where the sun or moon is blocked (same depth and constants).
             if (hCb[83] > 0.5f && hCb[85] > 0.0f && sSunPs.Get() != nullptr && sSunBlend.Get() != nullptr) {
@@ -882,6 +1295,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
 
             // Put everything back the way DrawTriangles expects it (the depth view is bound again last).
             mContext->PSSetShaderResources(1, 1, hPrevSrv1.GetAddressOf());
+            mContext->PSSetShaderResources(2, 1, hPrevSrv2.GetAddressOf());
             mContext->PSSetConstantBuffers(6, 1, hPrevCb6.GetAddressOf());
             mContext->OMSetRenderTargets(1, hRtvs, hPrevDsv.Get());
             mContext->RSSetViewports(1, &hPrevViewport);
@@ -894,6 +1308,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
             mContext->PSSetShader(hPrevPs.Get(), nullptr, 0);
             // Forget the cached texture view of slot 1 so the next game draw binds its own again.
             mLastResourceViews[1].Reset();
+            mLastResourceViews[2].Reset();
 
             static bool sLoggedHudLights = false;
             if (!sLoggedHudLights) {
@@ -1103,11 +1518,14 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
     if (!depthDebug && !gReDemakeLightsApplied && cvars->GetInteger("gEnhancements.RemakeLights", 0) != 0 &&
         gReDemakeProjCount > 0 && gReDemakeLightCount > 0 && srcFb.depth_stencil_srv.Get() != nullptr) {
         if (ensureLights()) {
-            float lightCb[23 * 4] = {};
+            float lightCb[kLightsCbVec4 * 4] = {};
             float lightIntensity = 0.0f;
             float lightRange = 0.0f;
             int lightCount = 0;
             if (ReDemakeBuildLightsCb(lightCb, width, height, &lightIntensity, &lightRange, &lightCount)) {
+                if (lightCb[95] > 0.5f && !ensureSunMap()) {
+                    lightCb[95] = 0.0f;
+                }
                 D3D11_MAPPED_SUBRESOURCE lms;
                 if (SUCCEEDED(mContext->Map(sLightsCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &lms))) {
                     memcpy(lms.pData, lightCb, sizeof(lightCb));
@@ -1127,6 +1545,8 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
                     }
                     ID3D11ShaderResourceView* lDepthSrv[1] = { srcFb.depth_stencil_srv.Get() };
                     mContext->PSSetShaderResources(1, 1, lDepthSrv);
+                    ID3D11ShaderResourceView* lMapSrv[1] = { lightCb[95] > 0.5f ? sMapSrv.Get() : nullptr };
+                    mContext->PSSetShaderResources(2, 1, lMapSrv);
                     mContext->Draw(3, 0);
                     if (!useMask && lightCb[83] > 0.5f && lightCb[85] > 0.0f && sSunPs.Get() != nullptr &&
                         sSunBlend.Get() != nullptr) {
@@ -1136,6 +1556,7 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
                     }
                     ID3D11ShaderResourceView* lNoSrv[1] = { nullptr };
                     mContext->PSSetShaderResources(1, 1, lNoSrv);
+                    mContext->PSSetShaderResources(2, 1, lNoSrv);
                     ID3D11Buffer* lNoCb[1] = { nullptr };
                     mContext->PSSetConstantBuffers(6, 1, lNoCb);
                     mContext->OMSetBlendState(mPostBlend.Get(), noBlendFactor, 0xFFFFFFFF);

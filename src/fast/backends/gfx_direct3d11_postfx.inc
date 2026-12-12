@@ -240,10 +240,10 @@ float3 PosFromDepthAt(int2 ip) {
 // Surface normal in camera space from the depth of the neighbouring pixels (takes the neighbour on the side with the
 // smaller depth jump, so edges of objects do not give a wild normal). Returns zero when it cannot be worked out.
 float3 NormalFromDepth(float3 p, int2 ip) {
-    float3 px1 = PosFromDepthAt(ip + int2(1, 0));
-    float3 px0 = PosFromDepthAt(ip - int2(1, 0));
-    float3 py1 = PosFromDepthAt(ip + int2(0, 1));
-    float3 py0 = PosFromDepthAt(ip - int2(0, 1));
+    float3 px1 = PosFromDepthAt(ip + int2(2, 0));
+    float3 px0 = PosFromDepthAt(ip - int2(2, 0));
+    float3 py1 = PosFromDepthAt(ip + int2(0, 2));
+    float3 py0 = PosFromDepthAt(ip - int2(0, 2));
     float3 dx = (abs(px1.z - p.z) < abs(px0.z - p.z)) ? (px1 - p) : (p - px0);
     float3 dy = (abs(py1.z - p.z) < abs(py0.z - p.z)) ? (py1 - p) : (p - py0);
     float3 n = cross(dx, dy);
@@ -261,13 +261,13 @@ float3 NormalFromDepth(float3 p, int2 ip) {
 float MapShadowFactor(float3 p, int2 ip, out float outside) {
     float3 n = NormalFromDepth(p, ip);
     float3 nw = n.x * uLH.xyz + n.y * uLI.xyz + n.z * uLJ.xyz;
+    // Surfaces turned away from the sun are already dark from the game's own lighting. The map cannot decide them
+    // steadily (the surface is at the same depth as the map), so they are left alone, with a smooth change in between.
+    float facing = 1.0;
+    if (dot(n, n) > 0.25) {
+        facing = smoothstep(0.02, 0.30, dot(nw, uLN.xyz));
+    }
     float3 wp = p.x * uLH.xyz + p.y * uLI.xyz + p.z * uLJ.xyz + uLK.xyz;
-    // Size of one map texel in game units, and how tilted the surface is in relation to the sun.
-    float texelW = 2.0 * uLI.w / uLN.w;
-    float cs = saturate(dot(nw, uLN.xyz));
-    float tanT = sqrt(max(1.0 - cs * cs, 0.0)) / max(cs, 0.2);
-    // Normal offset: pushes the point out of the surface (more when it is tilted), so it does not shadow itself.
-    wp += nw * (texelW * 1.5 * (1.0 - cs));
     float3 d = wp - uLO.xyz;
     float lx = dot(d, uLL.xyz) / uLI.w;
     float ly = dot(d, uLM.xyz) / uLI.w;
@@ -277,10 +277,10 @@ float MapShadowFactor(float3 p, int2 ip, out float outside) {
         outside = 1.0;
         return 1.0;
     }
-    // The depth of the game is coarse, and more so far from the camera: the bias grows with distance and with the tilt.
-    float bias = uLK.w + (-p.z) * 0.004 + min(texelW * tanT, uLK.w * 2.0);
-    // Soft comparison: near the limit the result is a grey step, not a jump, so small noise does not make it blink.
-    float soft = max(bias * 0.5, 1.0);
+    // The depth of the game is coarse, and more so far from the camera: the bias grows a little with distance.
+    float bias = uLK.w + (-p.z) * 0.003;
+    // Soft comparison over a short range, so small depth noise does not make the edge blink.
+    float soft = max(bias * 0.3, 1.0);
     float size = uLN.w;
     int2 base = (int2)floor(float2((lx * 0.5 + 0.5) * size, (0.5 - ly * 0.5) * size));
     int tapStep = max((int)uLO.w, 1);
@@ -295,7 +295,7 @@ float MapShadowFactor(float3 p, int2 ip, out float outside) {
             lit += saturate((mapDist - (recv - bias)) / (2.0 * soft) + 0.5);
         }
     }
-    return lit / 9.0;
+    return lerp(1.0, lit / 9.0, facing);
 }
 
 // Sun and moon shadow on the real image. The output is how much of each colour channel to take away: the blend state

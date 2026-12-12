@@ -221,8 +221,53 @@ float4 PSLights(float4 pos : SV_Position) : SV_Target {
 // Sun shadow map: the point (camera space) goes to the world and then to the light's view, and is compared with the
 // depth map drawn from the sun. Does not depend on what the camera sees. Returns 1 when the light reaches the point and
 // 0 when the map has something in the way. outside is set to 1 when the map does not cover the point (the result is 1).
-float MapShadowFactor(float3 p, out float outside) {
+float3 PosFromDepthAt(int2 ip) {
+    int2 hiPix = int2((int)(1.0 / uLB.z) - 1, (int)(1.0 / uLB.w) - 1);
+    int2 q = clamp(ip, int2(0, 0), hiPix);
+    float d = uDepth.Load(int3(q, 0));
+    float ndcZ = d * 2.0 - 1.0;
+    float den = ndcZ * uLA.z - uLA.x;
+    if (abs(den) < 0.0000001) {
+        den = 0.0000001;
+    }
+    float dist = abs(uLA.y / den);
+    float w = abs(uLA.z) * dist;
+    float ndcX = ((float)q.x + 0.5) * uLB.z * 2.0 - 1.0;
+    float ndcY = 1.0 - ((float)q.y + 0.5) * uLB.w * 2.0;
+    return float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
+}
+
+// Surface normal in camera space from the depth of the neighbouring pixels (takes the neighbour on the side with the
+// smaller depth jump, so edges of objects do not give a wild normal). Returns zero when it cannot be worked out.
+float3 NormalFromDepth(float3 p, int2 ip) {
+    float3 px1 = PosFromDepthAt(ip + int2(1, 0));
+    float3 px0 = PosFromDepthAt(ip - int2(1, 0));
+    float3 py1 = PosFromDepthAt(ip + int2(0, 1));
+    float3 py0 = PosFromDepthAt(ip - int2(0, 1));
+    float3 dx = (abs(px1.z - p.z) < abs(px0.z - p.z)) ? (px1 - p) : (p - px0);
+    float3 dy = (abs(py1.z - p.z) < abs(py0.z - p.z)) ? (py1 - p) : (p - py0);
+    float3 n = cross(dx, dy);
+    float l = length(n);
+    if (l < 0.00001) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    n = n / l;
+    if (dot(n, p) > 0.0) {
+        n = -n;
+    }
+    return n;
+}
+
+float MapShadowFactor(float3 p, int2 ip, out float outside) {
+    float3 n = NormalFromDepth(p, ip);
+    float3 nw = n.x * uLH.xyz + n.y * uLI.xyz + n.z * uLJ.xyz;
     float3 wp = p.x * uLH.xyz + p.y * uLI.xyz + p.z * uLJ.xyz + uLK.xyz;
+    // Size of one map texel in game units, and how tilted the surface is in relation to the sun.
+    float texelW = 2.0 * uLI.w / uLN.w;
+    float cs = saturate(dot(nw, uLN.xyz));
+    float tanT = sqrt(max(1.0 - cs * cs, 0.0)) / max(cs, 0.2);
+    // Normal offset: pushes the point out of the surface (more when it is tilted), so it does not shadow itself.
+    wp += nw * (texelW * 1.5 * (1.0 - cs));
     float3 d = wp - uLO.xyz;
     float lx = dot(d, uLL.xyz) / uLI.w;
     float ly = dot(d, uLM.xyz) / uLI.w;
@@ -232,6 +277,10 @@ float MapShadowFactor(float3 p, out float outside) {
         outside = 1.0;
         return 1.0;
     }
+    // The depth of the game is coarse, and more so far from the camera: the bias grows with distance and with the tilt.
+    float bias = uLK.w + (-p.z) * 0.004 + min(texelW * tanT, uLK.w * 2.0);
+    // Soft comparison: near the limit the result is a grey step, not a jump, so small noise does not make it blink.
+    float soft = max(bias * 0.5, 1.0);
     float size = uLN.w;
     int2 base = (int2)floor(float2((lx * 0.5 + 0.5) * size, (0.5 - ly * 0.5) * size));
     int tapStep = max((int)uLO.w, 1);
@@ -243,7 +292,7 @@ float MapShadowFactor(float3 p, out float outside) {
         for (int ox = -1; ox <= 1; ox++) {
             int2 tp = clamp(base + int2(ox, oy) * tapStep, int2(0, 0), hi);
             float mapDist = uMap.Load(int3(tp, 0)) * (2.0 * uLJ.w);
-            lit += (recv - uLK.w > mapDist) ? 0.0 : 1.0;
+            lit += saturate((mapDist - (recv - bias)) / (2.0 * soft) + 0.5);
         }
     }
     return lit / 9.0;
@@ -275,7 +324,7 @@ float4 PSSunShadow(float4 pos : SV_Position) : SV_Target {
     if (uLH.w > 0.5) {
         // Sun shadow map: the same for any camera angle.
         float outsideMap;
-        reach = MapShadowFactor(p, outsideMap);
+        reach = MapShadowFactor(p, (int2)pos.xy, outsideMap);
     } else {
         reach = DirShadowFactor(p, uLE.xyz, pos.xy);
         int extra = min((int)uLF.z, 3);
@@ -294,7 +343,7 @@ float4 PSSunShadow(float4 pos : SV_Position) : SV_Target {
     // moon a darker blue one). A dim light gives a weaker shadow.
     float peak = max(uLG.r, max(uLG.g, uLG.b));
     float3 lightTone = uLG.rgb / max(peak, 0.001);
-    float3 tint = float3(0.50, 0.55, 0.75) * (0.6 + 0.4 * lightTone);
+    float3 tint = float3(0.30, 0.35, 0.55) * (0.6 + 0.4 * lightTone);
     float amount = sqrt(saturate(peak));
     return float4((1.0 - tint) * (blocked * amount), 0.0);
 }
@@ -312,14 +361,14 @@ float4 PSShadowMask(float4 pos : SV_Position) : SV_Target {
     }
     float dist = abs(uLA.y / den);
     float w = abs(uLA.z) * dist;
-    float ndcX = pos.x * uLB.z * 2.0 - 1.0;
-    float ndcY = 1.0 - pos.y * uLB.w * 2.0;
+    float ndcX = (pos.x + 0.5) * uLB.z * 2.0 - 1.0;
+    float ndcY = 1.0 - (pos.y + 0.5) * uLB.w * 2.0;
     float3 p = float3(ndcX * w * uLB.x, ndcY * w * uLB.y, -dist);
     if (uLE.w > 0.0 && uLF.y > 0.0 && uLH.w > 0.5) {
         // Sun shadow map: white = the light reaches the pixel, red = blocked, blue = too far from the camera (the real
         // shadow fades out), green = outside the area the map covers.
         float outsideMap;
-        float mapReach = MapShadowFactor(p, outsideMap);
+        float mapReach = MapShadowFactor(p, (int2)pos.xy, outsideMap);
         if (outsideMap > 0.5) {
             return float4(0.3, 1.0, 0.3, 1.0);
         }

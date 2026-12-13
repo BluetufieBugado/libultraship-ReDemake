@@ -706,7 +706,7 @@ extern "C" void gReDemakeSetSunFrame(const float* sunDirWorld, const float* camT
     sSunFrame.valid = true;
 }
 
-static const int kSunMapSize = 1024;
+static const int kSunMapSize = 2048;
 static const size_t kSunMapMaxTris = 40000;
 
 // The area the map covers: a square of 2 * halfSize game units seen from the sun, centred on the player.
@@ -746,7 +746,7 @@ static bool ReDemakeSunMapFrameCompute(ReDemakeSunMapFrame* f, bool flip) {
         r[i] /= rl;
     }
     float u[3] = { l[1] * r[2] - l[2] * r[1], l[2] * r[0] - l[0] * r[2], l[0] * r[1] - l[1] * r[0] };
-    f->halfSize = 1500.0f;
+    f->halfSize = 1200.0f;
     f->halfDepth = 4000.0f;
     // Move the centre in whole texels (in the light's view) so the map does not shimmer when the player walks.
     const float texel = 2.0f * f->halfSize / (float)kSunMapSize;

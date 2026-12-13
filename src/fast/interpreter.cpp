@@ -1488,6 +1488,12 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
 float gReDemakeProj[8][16];
 int gReDemakeProjCount = 0;
 
+// ReDemake: the view matrix (world to camera, row vectors) that the interpreter uses to draw this frame. When frame
+// interpolation is on, it is the interpolated one, so it matches exactly what is on screen. The sun shadow map uses
+// it to find where each pixel is in the world. It is cleared at the start of every frame.
+float gReDemakeView[16];
+bool gReDemakeViewValid = false;
+
 // ReDemake: point lights (torches, Navi) filled by the game once per frame, in camera space, for the DirectX 11
 // post-process. Each light is 8 floats: x, y, z (camera space), radius, r, g, b (0 to 1), unused.
 // C linkage so the game code (plain C) can write to it.
@@ -1595,6 +1601,11 @@ void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
         if (parameters & mtx_load) {
             memcpy(mRsp->P_matrix, matrix, sizeof(matrix));
         } else {
+            // ReDemake: a view matrix multiplied into a plain perspective projection, before the HUD starts.
+            if (!sReDemakeLightsTried && !ReDemakeIsNotPerspective(&mRsp->P_matrix[0][0])) {
+                memcpy(gReDemakeView, matrix, sizeof(matrix));
+                gReDemakeViewValid = true;
+            }
             MatrixMul(mRsp->P_matrix, matrix, mRsp->P_matrix);
         }
     } else { // G_MTX_MODELVIEW
@@ -5209,6 +5220,7 @@ void Interpreter::RunGuiOnly() {
     SpReset();
     sReDemakeLightsTried = false;
     gReDemakeLightsApplied = false;
+    gReDemakeViewValid = false;
     ReDemakeDiagFrameStart();
 
     mGetPixelDepthPending.clear();
@@ -5252,6 +5264,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     SpReset();
     sReDemakeLightsTried = false;
     gReDemakeLightsApplied = false;
+    gReDemakeViewValid = false;
     ReDemakeDiagFrameStart();
 
     mGetPixelDepthPending.clear();

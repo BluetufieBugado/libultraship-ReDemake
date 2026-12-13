@@ -642,6 +642,8 @@ void GfxRenderingAPIDX11::DrawBloom(uint32_t width, uint32_t height, float thres
 // Filled by the interpreter (interpreter.cpp): the perspective projection matrices loaded during the frame.
 extern float gReDemakeProj[8][16];
 extern int gReDemakeProjCount;
+extern float gReDemakeView[16];
+extern bool gReDemakeViewValid;
 
 // Set by this backend, called by the interpreter when the HUD starts (see interpreter.cpp).
 extern std::function<bool(int)> gReDemakeLightsHook;
@@ -864,10 +866,47 @@ static bool ReDemakeBuildLightsCb(float* lightCb, uint32_t width, uint32_t heigh
     if (sunOn && cvars->GetInteger("gEnhancements.RemakeSunMap", 0) != 0) {
         ReDemakeSunMapFrame mapFrame;
         if (ReDemakeSunMapFrameCompute(&mapFrame, cvars->GetInteger("gEnhancements.RemakeSunFlip", 0) != 0)) {
+            // Camera to world. The game gives it once per game tick, but with frame interpolation the picture is drawn
+            // with in-between cameras. So when the interpreter has the view matrix it drew this frame with, use its
+            // inverse (the 3x3 part is a rotation, so the inverse is the transpose).
+            float c2w[12];
+            for (int k = 0; k < 12; k++) {
+                c2w[k] = sSunFrame.camToWorld[k];
+            }
+            if (gReDemakeViewValid) {
+                const float* v = gReDemakeView;
+                for (int i = 0; i < 3; i++) {
+                    for (int j = 0; j < 3; j++) {
+                        c2w[i * 3 + j] = v[j * 4 + i];
+                    }
+                }
+                for (int j = 0; j < 3; j++) {
+                    c2w[9 + j] = -(v[12] * v[j * 4 + 0] + v[13] * v[j * 4 + 1] + v[14] * v[j * 4 + 2]);
+                }
+                static int sCamFrames = 0;
+                static int sCamLogged = 0;
+                if ((sCamFrames++ % 90) == 0 && sCamLogged < 14) {
+                    float maxRot = 0.0f;
+                    float maxPos = 0.0f;
+                    for (int k = 0; k < 12; k++) {
+                        float dk = c2w[k] - sSunFrame.camToWorld[k];
+                        dk = dk < 0.0f ? -dk : dk;
+                        if (k < 9) {
+                            maxRot = dk > maxRot ? dk : maxRot;
+                        } else {
+                            maxPos = dk > maxPos ? dk : maxPos;
+                        }
+                    }
+                    sCamLogged++;
+                    SPDLOG_INFO("ReDemake sun map (DX11): camera of the game vs camera of the render, rotation diff {:.4f}, "
+                                "position diff {:.2f}",
+                                maxRot, maxPos);
+                }
+            }
             for (int row = 0; row < 4; row++) {
-                lightCb[92 + row * 4 + 0] = sSunFrame.camToWorld[row * 3 + 0];
-                lightCb[92 + row * 4 + 1] = sSunFrame.camToWorld[row * 3 + 1];
-                lightCb[92 + row * 4 + 2] = sSunFrame.camToWorld[row * 3 + 2];
+                lightCb[92 + row * 4 + 0] = c2w[row * 3 + 0];
+                lightCb[92 + row * 4 + 1] = c2w[row * 3 + 1];
+                lightCb[92 + row * 4 + 2] = c2w[row * 3 + 2];
             }
             lightCb[95] = 1.0f;
             lightCb[99] = mapFrame.halfSize;

@@ -282,7 +282,14 @@ float MapShadowFactor(float3 p, int2 ip, out float outside) {
     // Soft comparison over a short range, so small depth noise does not make the edge blink.
     float soft = max(bias * 0.3, 1.0);
     float size = uLN.w;
-    int2 base = (int2)floor(float2((lx * 0.5 + 0.5) * size, (0.5 - ly * 0.5) * size));
+    float2 mp = float2((lx * 0.5 + 0.5) * size, (0.5 - ly * 0.5) * size);
+    int2 base = (int2)floor(mp);
+    float2 fr = mp - (float2)base;
+    // Weights by where the point falls inside the texel (tent filter), so the edge moves smoothly and does not step.
+    float3 wx = float3(1.0 - fr.x, 1.5 - abs(0.5 - fr.x), fr.x);
+    float3 wy = float3(1.0 - fr.y, 1.5 - abs(0.5 - fr.y), fr.y);
+    wx = wx / (wx.x + wx.y + wx.z);
+    wy = wy / (wy.x + wy.y + wy.z);
     int tapStep = max((int)uLO.w, 1);
     int2 hi = int2((int)size - 1, (int)size - 1);
     float lit = 0.0;
@@ -292,10 +299,10 @@ float MapShadowFactor(float3 p, int2 ip, out float outside) {
         for (int ox = -1; ox <= 1; ox++) {
             int2 tp = clamp(base + int2(ox, oy) * tapStep, int2(0, 0), hi);
             float mapDist = uMap.Load(int3(tp, 0)) * (2.0 * uLJ.w);
-            lit += saturate((mapDist - (recv - bias)) / (2.0 * soft) + 0.5);
+            lit += wx[ox + 1] * wy[oy + 1] * saturate((mapDist - (recv - bias)) / (2.0 * soft) + 0.5);
         }
     }
-    return lerp(1.0, lit / 9.0, facing);
+    return lerp(1.0, lit, facing);
 }
 
 // Sun and moon shadow on the real image. The output is how much of each colour channel to take away: the blend state
@@ -1084,6 +1091,10 @@ void* GfxRenderingAPIDX11::ApplyPostProcess(int fb_id) {
                 rd.FillMode = D3D11_FILL_SOLID;
                 rd.CullMode = D3D11_CULL_NONE;
                 rd.DepthClipEnable = TRUE;
+                // Slope-scaled bias: pushes the map surfaces away from the sun by an amount that follows how tilted each
+                // triangle is, so sunlit walls and ground do not shadow themselves. The limit keeps it from growing wild.
+                rd.SlopeScaledDepthBias = 1.5f;
+                rd.DepthBiasClamp = 0.002f;
                 D3D11_DEPTH_STENCIL_DESC dsd;
                 ZeroMemory(&dsd, sizeof(dsd));
                 dsd.DepthEnable = TRUE;

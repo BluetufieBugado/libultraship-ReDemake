@@ -259,14 +259,6 @@ float3 NormalFromDepth(float3 p, int2 ip) {
 }
 
 float MapShadowFactor(float3 p, int2 ip, out float outside) {
-    float3 n = NormalFromDepth(p, ip);
-    float3 nw = n.x * uLH.xyz + n.y * uLI.xyz + n.z * uLJ.xyz;
-    // Surfaces turned away from the sun are already dark from the game's own lighting. The map cannot decide them
-    // steadily (the surface is at the same depth as the map), so they are left alone, with a smooth change in between.
-    float facing = 1.0;
-    if (dot(n, n) > 0.25) {
-        facing = smoothstep(0.02, 0.30, dot(nw, uLN.xyz));
-    }
     float3 wp = p.x * uLH.xyz + p.y * uLI.xyz + p.z * uLJ.xyz + uLK.xyz;
     float3 d = wp - uLO.xyz;
     float lx = dot(d, uLL.xyz) / uLI.w;
@@ -302,7 +294,7 @@ float MapShadowFactor(float3 p, int2 ip, out float outside) {
             lit += wx[ox + 1] * wy[oy + 1] * saturate((mapDist - (recv - bias)) / (2.0 * soft) + 0.5);
         }
     }
-    return lerp(1.0, lit, facing);
+    return lit;
 }
 
 // Sun and moon shadow on the real image. The output is how much of each colour channel to take away: the blend state
